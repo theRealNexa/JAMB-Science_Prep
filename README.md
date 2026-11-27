@@ -2,7 +2,7 @@
 
 A self-contained, multi-subject multiple-choice quiz app for JAMB revision — Mathematics, English, Chemistry, and Biology. No build step, no backend, no dependencies.
 
-**[Live demo](#)** *(add your deployed link here once hosted)*
+**[Live demo](#)** *https://jambcbtprep.vercel.app/*
 
 ## Features
 
