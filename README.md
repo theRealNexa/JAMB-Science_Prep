@@ -1,76 +1,83 @@
-# JAMB Core Science Prep
 
-A self-contained, multi-subject multiple-choice quiz app for JAMB revision — Mathematics, English, Chemistry, and Biology. No build step, no backend, no dependencies.
+# JAMB Prep
 
-**[Live demo](#)** *https://jambcbtprep.vercel.app/*
+A multi-subject JAMB practice app: study mode, timed mock sets, bookmarks, a missed-questions list, daily streaks and a Need-to-Know reference tab. Plain HTML, CSS and JavaScript. No framework and no build step.
+
+**Live:** https://jambcbtprep.vercel.app/
 
 ## Features
 
-- **JAMB-style questions** across four core subjects
-- **Topic filtering** within a subject's question set
-- **Question navigator** — a grid of numbered boxes to jump to any question directly; shows answered vs. unanswered at a glance
-- **Instant feedback** — see the correct answer and a worked explanation as soon as you select an option
-- **Score breakdown** — per-topic score summary at the end of each attempt
-- **Persistent history** — past attempts are saved in the browser (`localStorage`) and survive reloads
-- **Reset control** — clear all saved progress and history with one click
+- **Departments.** Students pick Science, Art or Commercial. Mathematics and English are for everyone; other subjects follow the department.
+- **Study mode.** Go at your own pace and see the answer and explanation straight after each question.
+- **Timed mode.** A random set balanced across the chosen subjects, with one countdown. Answers are revealed at the end.
+- **Topic filters** within each subject.
+- **Question navigator**, plus keyboard shortcuts: `A`–`D` or `1`–`4` to answer, `←` `→` to move.
+- **Saved questions** and a **missed-questions list** (from timed sets).
+- **Score breakdown** by topic and the last 20 attempts.
+- **Daily streak**, counted on the student's local calendar day.
+- **Need-to-Know tab** with a glossary and quick facts (Biology so far).
+- Light and dark themes follow the system setting.
+
+## Content status
+
+| Subject | Department | Questions |
+|---|---|---|
+| Mathematics | everyone | 300 (15 topics × 20) |
+| Chemistry | Science | 150 (Stoichiometry, Gas Laws, Kinetic Theory) |
+| English | everyone | none yet |
+| Biology | Science | none yet (glossary only) |
+
+Subjects with no questions appear as "soon" and can't be selected.
 
 ## Project structure
 
-```
-jamb-prep/
-├── index.html              # app shell — markup, styles, quiz logic
-└── questions/
-    ├── chemistry.js        # Chemistry question bank
-    ├── mathematics.js      # Mathematics question bank
-    ├── english.js           # English Language question bank
-    └── biology.js           # Biology question bank
+```text
+index.html            page, styles, Firebase config
+app.js                all app logic
+questions/*.js        one question bank per subject
+glossary/biology.js   Need-to-Know content
 ```
 
-Each subject's questions live in their own file under `questions/` and are loaded as plain `<script>` tags in `index.html`, then merged into one array at runtime. This keeps subjects easy to add to independently — no build tooling needed.
+Questions are loaded as plain `<script>` tags and registered in the `SUBJECTS` array at the top of `app.js`.
 
-**Current status:** Chemistry has a full question bank (Stoichiometry, Gas Laws, Kinetic Theory of Matter). Mathematics, English, and Biology are scaffolded but empty — see [Contributing](#contributing) below.
+## Adding questions
 
-## Usage
-
-Open `index.html` directly in a browser — no server required.
-
-To deploy:
-
-- **GitHub Pages** — enable Pages on this repo (Settings → Pages → deploy from branch); the app will be served as-is
-- **Netlify / Vercel** — connect the repo or drag-and-drop the folder
-
-No build step is required for any of these.
-
-## Contributing
-
-The easiest way to grow this: add questions to the relevant file in `questions/`.
-
-Each question follows this shape:
+Add objects to the right file in `questions/`:
 
 ```js
 {
-  subject: "Mathematics",       // must match the subject this file represents
-  topic: "Quadratic Equations", // sub-topic within the subject, used for filtering
-  q: "Question text here...",
-  options: ["Option A", "Option B", "Option C", "Option D"],
-  correct: 1,                   // index (0-based) of the correct option
+  topic: "Quadratic Equations",   // used for filtering
+  q: "Question text...",
+  options: ["A", "B", "C", "D"],  // exactly four
+  correct: 1,                     // 0-based index of the right option
   explain: "Worked explanation shown after answering."
 }
 ```
 
-To add a new subject entirely:
+`subject` is filled in automatically. All text is escaped before display, so `x < 3` and `a & b` are safe to write as-is. HTML tags are shown literally, not rendered.
 
-1. Create `questions/<subject>.js` following the pattern in the existing files (declare a `const <SUBJECT>_QUESTIONS = [...]`)
-2. Add a `<script src="questions/<subject>.js"></script>` tag in `index.html`
-3. Spread it into the combined `QUESTIONS` array alongside the others
+**Question ids are stable.** Each id is derived from the subject and question text, so you can reorder or insert questions freely without breaking students' saved bookmarks and missed lists. The one rule: **editing a question's text gives it a new id**, which drops it from anyone's saved lists. To fix a typo without that, give the question an explicit `id: "chem-stoich-001"` field first.
 
-Aim for questions that carry the tone, phrasing, and difficulty of real JAMB questions — not just any MCQ.
+To add a subject: create `questions/<subject>.js` declaring `const <SUBJECT>_QUESTIONS = [...]`, add its `<script>` tag in `index.html`, and add one entry to `SUBJECTS` in `app.js`.
 
-## Notes
+## Data and privacy
 
-- Score history is stored per-browser via `localStorage` (key: `chem-quiz-history-v1`), not in a database — it won't sync across devices.
-- No tracking, no external requests, no build tooling.
+Progress is stored in the browser (`localStorage`), and **the app also syncs to Firebase Firestore**:
+
+- Collections: `attempts`, `bookmarks`, `missed`, `streaks`, `profiles`.
+- Each record includes the student's **name and department**.
+- Vercel Analytics is also loaded.
+
+The sign-up dialog tells students this. The Firebase config in `index.html` is public by design, so **access control is entirely your Firestore security rules**. Review them: they should allow create-only writes with field validation, and no public reads. Read the data through an authenticated admin path instead, such as the Firebase console or an Admin SDK service, never a client using this public key.
+
+## Run and deploy
+
+Open `index.html` in a browser, or serve the folder with any static host (Vercel, Netlify, GitHub Pages). There is nothing to build.
+
+## Storage keys
+
+`jamb-quiz-history-v2`, `jamb-streak-v1`, `jamb-bookmarks-v2`, `jamb-missed-v2`, `jamb-username-v1`, `jamb-dept-v1`. Bookmarks and missed lists saved by older versions (index-based ids) are migrated automatically on first load.
 
 ## License
 
-Personal/educational use.
+Personal / educational use.
