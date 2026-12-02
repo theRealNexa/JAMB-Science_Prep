@@ -1,8 +1,11 @@
 // ===================== DATA =====================
-// NOTE: keep this array in the ORIGINAL order (Chemistry, Mathematics, English, Biology).
-// Question ids (_id) are index-based, so reordering would break saved bookmarks / missed questions.
-// To add a subject: add the questions/<subject>.js file, add a <script> tag in index.html,
+// To add a subject: add questions/<subject>.js, add a <script> tag in index.html,
 // then add ONE entry here. dept is 'general' (everyone) or a key from DEPARTMENTS.
+//
+// Question ids are STABLE: derived from subject + question text (or an explicit
+// `id` field on the question). Reordering or inserting questions is safe.
+// The array order below only matters for the one-time migration of old
+// index-based bookmarks / missed lists (see migrateLegacyIds).
 const DEPARTMENTS = {
   science: "Science",
   art: "Art",
@@ -16,13 +19,31 @@ const SUBJECTS = [
   { name: "Biology",     dept: "science", data: typeof BIOLOGY_QUESTIONS     !== 'undefined' ? BIOLOGY_QUESTIONS     : [] },
 ];
 
+function hashId(str){ // FNV-1a, 32-bit
+  let h = 0x811c9dc5;
+  for(let i = 0; i < str.length; i++){
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(36);
+}
+
 const ALL_QUESTIONS = [];
+const QUESTION_BY_ID = new Map();
 SUBJECTS.forEach(s => s.data.forEach(q => { q.subject = s.name; ALL_QUESTIONS.push(q); }));
-ALL_QUESTIONS.forEach((q, i) => { q._id = i; });
+ALL_QUESTIONS.forEach((q, i) => {
+  q._legacyId = i; // old index-based id, used only for migration
+  const base = q.id ? String(q.id) : 'q' + hashId(q.subject + '|' + q.q);
+  let id = base, n = 2;
+  while(QUESTION_BY_ID.has(id)) id = base + '-' + (n++);
+  q._id = id;
+  QUESTION_BY_ID.set(id, q);
+});
+function questionById(id){ return QUESTION_BY_ID.get(id); }
 
 // topics per subject (derived from the questions)
 SUBJECTS.forEach(s => {
-  s.topics = Array.from(new Set(ALL_QUESTIONS.filter(q => q.subject === s.name).map(q => q.topic)));
+  s.topics = Array.from(new Set(s.data.map(q => q.topic)));
 });
 
 const GLOSSARY_SUBJECTS = {
@@ -32,11 +53,21 @@ const GLOSSARY_SUBJECTS = {
   }
 };
 
+// ===================== SMALL HELPERS =====================
+// Escape anything that goes into innerHTML so "x<y" or "a & b" can never break the page.
+function esc(s){
+  return String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+}
+const LETTERS = ['A','B','C','D'];
+const $ = id => document.getElementById(id);
+
 // ===================== STORAGE KEYS =====================
 const K_HISTORY = "jamb-quiz-history-v2";
 const K_STREAK = "jamb-streak-v1";
-const K_BOOKMARKS = "jamb-bookmarks-v1";
-const K_MISSED = "jamb-missed-v1";
+const K_BOOKMARKS = "jamb-bookmarks-v2";   // v2: stable string ids
+const K_MISSED = "jamb-missed-v2";         // v2: stable string ids
+const K_BOOKMARKS_OLD = "jamb-bookmarks-v1"; // v1: index-based ids
+const K_MISSED_OLD = "jamb-missed-v1";
 const K_USERNAME = "jamb-username-v1";
 const K_DEPT = "jamb-dept-v1";
 
@@ -50,6 +81,37 @@ function save(key, val){
   catch(e){ return false; }
 }
 
+// One-time: convert index-based ids saved by the old version into stable ids.
+// Best effort — it assumes the question banks haven't changed since they were saved.
+function migrateLegacyIds(){
+  try{
+    const oldB = localStorage.getItem(K_BOOKMARKS_OLD);
+    if(oldB !== null){
+      if(localStorage.getItem(K_BOOKMARKS) === null){
+        const ids = (JSON.parse(oldB) || [])
+          .map(i => Number.isInteger(i) ? ALL_QUESTIONS[i] : null)
+          .filter(Boolean).map(q => q._id);
+        save(K_BOOKMARKS, Array.from(new Set(ids)));
+      }
+      localStorage.removeItem(K_BOOKMARKS_OLD);
+    }
+    const oldM = localStorage.getItem(K_MISSED_OLD);
+    if(oldM !== null){
+      if(localStorage.getItem(K_MISSED) === null){
+        const entries = (JSON.parse(oldM) || [])
+          .map(m => {
+            const q = Number.isInteger(m.qId) ? ALL_QUESTIONS[m.qId] : null;
+            return q ? { ...m, qId: q._id } : null;
+          })
+          .filter(Boolean);
+        save(K_MISSED, entries);
+      }
+      localStorage.removeItem(K_MISSED_OLD);
+    }
+  }catch(e){ /* corrupt old data: start clean */ }
+}
+migrateLegacyIds();
+
 // ===================== USER IDENTITY =====================
 function getUsername(){ return localStorage.getItem(K_USERNAME); }
 function getDept(){
@@ -57,8 +119,8 @@ function getDept(){
   return d && DEPARTMENTS[d] ? d : null;
 }
 
-// Subjects this user can see: general ones always, plus their department's.
-// General subjects are listed first.
+// Subjects this user's department can see: general ones always, plus their department's.
+// General subjects are listed first. (Includes subjects that have no questions yet.)
 function visibleSubjects(){
   const dept = getDept();
   const list = SUBJECTS.filter(s => s.dept === 'general' || s.dept === dept);
@@ -68,6 +130,8 @@ function visibleSubjects(){
   ];
 }
 function isVisibleSubject(name){ return visibleSubjects().some(s => s.name === name); }
+// Subjects that can actually be practised right now.
+function practiceSubjects(){ return visibleSubjects().filter(s => s.data.length > 0); }
 
 // ===================== FIRESTORE SYNC =====================
 // Fire-and-forget: never blocks the quiz UI, and failures are silent
@@ -112,19 +176,27 @@ let sessionQuestions = [];   // the actual question objects for this run
 let sessionLabel = "";       // human label of what was selected (for history)
 let current = 0;
 let answers = {};            // sessionIndex -> selected option index
-let bookmarks = load(K_BOOKMARKS, []); // array of _id
+let bookmarks = load(K_BOOKMARKS, []); // array of stable question ids
 let timerInterval = null;
 let secondsRemaining = 0;
 let quizActive = false;
 
 // ===================== STREAK =====================
-function todayStr(){ return new Date().toISOString().slice(0,10); }
+// Local calendar dates (not UTC), so the day rolls over at the student's midnight.
+function localDateStr(d = new Date()){
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+function todayStr(){ return localDateStr(); }
+function yesterdayStr(){ const d = new Date(); d.setDate(d.getDate() - 1); return localDateStr(d); }
+
 function updateStreakOnActivity(){
   const s = load(K_STREAK, { count: 0, lastDate: null });
   const today = todayStr();
   if (s.lastDate === today) return s; // already counted today
-  const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0,10);
-  if (s.lastDate === yesterday) s.count += 1;
+  if (s.lastDate === yesterdayStr()) s.count += 1;
   else s.count = 1;
   s.lastDate = today;
   save(K_STREAK, s);
@@ -133,26 +205,38 @@ function updateStreakOnActivity(){
 }
 function renderStreak(){
   const s = load(K_STREAK, { count: 0, lastDate: null });
-  document.getElementById('streakBadge').textContent = `🔥 ${s.count} day streak`;
+  // A streak that wasn't continued yesterday or today is over.
+  const alive = s.lastDate === todayStr() || s.lastDate === yesterdayStr();
+  const n = alive ? s.count : 0;
+  $('streakBadge').textContent = `${n}-day streak`;
+  $('streakBadge').classList.toggle('on', n > 0);
 }
 
-// ===================== PROFILE UI (welcome + modal) =====================
+// ===================== MASTHEAD + PROFILE =====================
+function greeting(){
+  const h = new Date().getHours();
+  return h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
+}
+
 function renderProfileHeader(){
   const name = getUsername();
   const dept = getDept();
-  document.getElementById('welcome').textContent = name ? `Welcome ${name}` : '';
-  const badge = document.getElementById('deptBadge');
-  badge.textContent = dept ? `${DEPARTMENTS[dept]} · change` : 'Set department';
-  const subjectNames = visibleSubjects().map(s => s.name).join(' · ');
-  document.getElementById('eyebrow').textContent = subjectNames || 'JAMB Prep';
+  $('dateline').textContent = new Date().toLocaleDateString('en-GB', {
+    weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'
+  });
+  $('welcome').textContent = name ? `${greeting()}, ${name}.` : '';
+  $('deptBadge').textContent = dept ? `${DEPARTMENTS[dept]} · change` : 'Set department';
+  const names = practiceSubjects().map(s => s.name).join(' · ');
+  $('eyebrow').textContent = names || 'JAMB Prep';
 }
 
 let pickedDept = null;
 function renderDeptOptions(){
-  const box = document.getElementById('deptOptions');
+  const box = $('deptOptions');
   box.innerHTML = '';
   Object.entries(DEPARTMENTS).forEach(([key, label]) => {
-    const chip = document.createElement('div');
+    const chip = document.createElement('button');
+    chip.type = 'button';
     chip.className = 'chip' + (key === pickedDept ? ' active' : '');
     chip.textContent = label;
     chip.onclick = () => { pickedDept = key; renderDeptOptions(); };
@@ -161,24 +245,26 @@ function renderDeptOptions(){
 }
 
 function showProfileModal(isEdit){
-  const input = document.getElementById('nameInput');
+  const input = $('nameInput');
   input.value = getUsername() || '';
   pickedDept = getDept();
   renderDeptOptions();
-  document.getElementById('profileErr').textContent = '';
-  document.getElementById('profileCancel').classList.toggle('hidden', !isEdit);
-  document.getElementById('profileModal').classList.remove('hidden');
+  $('profileErr').textContent = '';
+  $('profileCancel').classList.toggle('hidden', !isEdit);
+  $('profileModal').classList.remove('hidden');
   setTimeout(() => input.focus(), 50);
 }
 function hideProfileModal(){
-  document.getElementById('profileModal').classList.add('hidden');
+  $('profileModal').classList.add('hidden');
 }
+function profileModalOpen(){ return !$('profileModal').classList.contains('hidden'); }
 
-document.getElementById('profileCancel').onclick = hideProfileModal;
-document.getElementById('deptBadge').onclick = () => showProfileModal(true);
-document.getElementById('profileSave').onclick = () => {
-  const name = document.getElementById('nameInput').value.trim().slice(0, 40);
-  const err = document.getElementById('profileErr');
+$('profileCancel').onclick = hideProfileModal;
+$('deptBadge').onclick = () => showProfileModal(true);
+$('nameInput').addEventListener('keydown', e => { if(e.key === 'Enter') $('profileSave').click(); });
+$('profileSave').onclick = () => {
+  const name = $('nameInput').value.trim().slice(0, 40);
+  const err = $('profileErr');
   if(!name){ err.textContent = 'Enter your name.'; return; }
   if(!pickedDept){ err.textContent = 'Pick your department.'; return; }
 
@@ -196,6 +282,8 @@ document.getElementById('profileSave').onclick = () => {
 
 // ===================== SUBJECT / TOPIC SELECTION =====================
 function toggleSubject(name){
+  const subj = SUBJECTS.find(s => s.name === name);
+  if(!subj || subj.data.length === 0) return; // nothing to practise yet
   if(selection[name]) delete selection[name];
   else selection[name] = { all: true, topics: new Set() };
   renderSelector();
@@ -231,19 +319,29 @@ function toggleTopic(name, topic){
   renderSelector();
 }
 
+function makeChip(label, { active = false, small = false, disabled = false, onclick = null } = {}){
+  const chip = document.createElement('button');
+  chip.type = 'button';
+  chip.className = 'chip' + (small ? ' small' : '') + (active ? ' active' : '') + (disabled ? ' disabled' : '');
+  chip.textContent = label;
+  if(disabled) chip.disabled = true;
+  else if(onclick) chip.onclick = onclick;
+  return chip;
+}
+
 function renderSelector(){
-  const bar = document.getElementById('subjectBar');
-  const panels = document.getElementById('topicPanels');
+  const bar = $('subjectBar');
+  const panels = $('topicPanels');
   bar.innerHTML = '';
   panels.innerHTML = '';
 
   const subjects = visibleSubjects();
   subjects.forEach(s => {
-    const chip = document.createElement('div');
-    chip.className = 'chip' + (selection[s.name] ? ' active' : '');
-    chip.textContent = s.name;
-    chip.onclick = () => toggleSubject(s.name);
-    bar.appendChild(chip);
+    if(s.data.length === 0){
+      bar.appendChild(makeChip(`${s.name} · soon`, { disabled: true }));
+    } else {
+      bar.appendChild(makeChip(s.name, { active: !!selection[s.name], onclick: () => toggleSubject(s.name) }));
+    }
   });
 
   subjects.forEach(s => {
@@ -253,25 +351,19 @@ function renderSelector(){
     panel.className = 'topic-panel';
     const label = document.createElement('div');
     label.className = 'panel-label';
-    label.textContent = s.name;
+    label.textContent = `${s.name} — topics`;
     panel.appendChild(label);
 
     const row = document.createElement('div');
     row.className = 'topic-bar';
-    row.style.marginBottom = '0';
 
-    const allChip = document.createElement('div');
-    allChip.className = 'chip small' + (sel.all ? ' active' : '');
-    allChip.textContent = 'All';
-    allChip.onclick = () => pickAll(s.name);
-    row.appendChild(allChip);
-
+    row.appendChild(makeChip('All', { small: true, active: sel.all, onclick: () => pickAll(s.name) }));
     s.topics.forEach(t => {
-      const c = document.createElement('div');
-      c.className = 'chip small' + (!sel.all && sel.topics.has(t) ? ' active' : '');
-      c.textContent = t;
-      c.onclick = () => toggleTopic(s.name, t);
-      row.appendChild(c);
+      row.appendChild(makeChip(t, {
+        small: true,
+        active: !sel.all && sel.topics.has(t),
+        onclick: () => toggleTopic(s.name, t)
+      }));
     });
 
     panel.appendChild(row);
@@ -287,9 +379,7 @@ function getSelectedGroups(){
   visibleSubjects().forEach(s => {
     const sel = selection[s.name];
     if(!sel) return;
-    const qs = ALL_QUESTIONS.filter(q =>
-      q.subject === s.name && (sel.all || sel.topics.has(q.topic))
-    );
+    const qs = s.data.filter(q => sel.all || sel.topics.has(q.topic));
     if(qs.length) groups.push({ subject: s.name, questions: qs });
   });
   return groups;
@@ -334,32 +424,32 @@ function pickBalanced(groups, n){
 }
 
 // ===================== SETUP HELPERS =====================
-document.getElementById('modeStudy').onclick = () => setMode('study');
-document.getElementById('modeTimed').onclick = () => setMode('timed');
+$('modeStudy').onclick = () => setMode('study');
+$('modeTimed').onclick = () => setMode('timed');
 function setMode(m){
   mode = m;
-  document.getElementById('modeStudy').classList.toggle('active', m === 'study');
-  document.getElementById('modeTimed').classList.toggle('active', m === 'timed');
-  document.getElementById('timedConfig').classList.toggle('hidden', m !== 'timed');
+  $('modeStudy').classList.toggle('active', m === 'study');
+  $('modeTimed').classList.toggle('active', m === 'timed');
+  $('timedConfig').classList.toggle('hidden', m !== 'timed');
   updateStartButton();
 }
 function updateStartButton(){
-  const btn = document.getElementById('startBtn');
+  const btn = $('startBtn');
   const hasSelection = Object.keys(selection).length > 0;
   btn.textContent = !hasSelection
     ? 'Pick a subject to begin'
-    : (mode === 'timed' ? 'Start Timed Set →' : 'Start Study Session →');
-  btn.style.opacity = hasSelection ? '1' : '0.55';
+    : (mode === 'timed' ? 'Start timed set →' : 'Start study session →');
+  btn.classList.toggle('dim', !hasSelection);
 }
 
-document.getElementById('qCountDown').onclick = () => { timedQCount = Math.max(5, timedQCount - 5); document.getElementById('qCountVal').textContent = timedQCount; };
-document.getElementById('qCountUp').onclick = () => { timedQCount = Math.min(80, timedQCount + 5); document.getElementById('qCountVal').textContent = timedQCount; };
-document.getElementById('timeLimitDown').onclick = () => { timedMinutes = Math.max(5, timedMinutes - 5); document.getElementById('timeLimitVal').textContent = timedMinutes; };
-document.getElementById('timeLimitUp').onclick = () => { timedMinutes = Math.min(90, timedMinutes + 5); document.getElementById('timeLimitVal').textContent = timedMinutes; };
+$('qCountDown').onclick = () => { timedQCount = Math.max(5, timedQCount - 5); $('qCountVal').textContent = timedQCount; };
+$('qCountUp').onclick = () => { timedQCount = Math.min(80, timedQCount + 5); $('qCountVal').textContent = timedQCount; };
+$('timeLimitDown').onclick = () => { timedMinutes = Math.max(5, timedMinutes - 5); $('timeLimitVal').textContent = timedMinutes; };
+$('timeLimitUp').onclick = () => { timedMinutes = Math.min(90, timedMinutes + 5); $('timeLimitVal').textContent = timedMinutes; };
 
-document.getElementById('startBtn').onclick = () => {
+$('startBtn').onclick = () => {
   const groups = getSelectedGroups();
-  if(groups.length === 0){ alert('Pick at least one subject (with questions) first.'); return; }
+  if(groups.length === 0){ alert('Pick at least one subject first.'); return; }
   const total = groups.reduce((n, g) => n + g.questions.length, 0);
 
   if(mode === 'timed'){
@@ -377,11 +467,12 @@ document.getElementById('startBtn').onclick = () => {
   updateStreakOnActivity();
   renderStreak();
 
-  document.getElementById('setupArea').classList.add('hidden');
-  document.getElementById('resultsArea').classList.add('hidden');
-  document.getElementById('quizArea').classList.remove('hidden');
+  $('setupArea').classList.add('hidden');
+  $('resultsArea').classList.add('hidden');
+  $('quizArea').classList.remove('hidden');
+  window.scrollTo(0, 0);
 
-  const timerEl = document.getElementById('timerDisplay');
+  const timerEl = $('timerDisplay');
   if(mode === 'timed'){
     timerEl.classList.remove('hidden');
     startTimer();
@@ -391,6 +482,17 @@ document.getElementById('startBtn').onclick = () => {
   }
 
   renderQuestion();
+};
+
+// Leave a session without recording it
+$('quitBtn').onclick = () => {
+  if(!confirm('Leave this session? Your answers will not be saved.')) return;
+  clearInterval(timerInterval);
+  quizActive = false;
+  $('quizArea').classList.add('hidden');
+  $('setupArea').classList.remove('hidden');
+  renderBookmarkList();
+  renderMissedList();
 };
 
 // ===================== TIMER =====================
@@ -408,9 +510,9 @@ function startTimer(){
 }
 function updateTimerDisplay(){
   const m = Math.floor(secondsRemaining / 60);
-  const s = secondsRemaining % 60;
-  const el = document.getElementById('timerDisplay');
-  el.textContent = `⏱ ${m}:${s.toString().padStart(2,'0')}`;
+  const s = Math.max(0, secondsRemaining % 60);
+  const el = $('timerDisplay');
+  el.textContent = `${m}:${s.toString().padStart(2,'0')}`;
   el.classList.toggle('low', secondsRemaining <= 60);
 }
 
@@ -423,7 +525,7 @@ function toggleBookmark(qId){
   save(K_BOOKMARKS, bookmarks);
 
   // sync current bookmark state for this question to cloud
-  const q = ALL_QUESTIONS.find(item => item._id === qId);
+  const q = questionById(qId);
   if(q){
     syncToCloud('bookmarks', {
       questionId: qId,
@@ -434,28 +536,26 @@ function toggleBookmark(qId){
     });
   }
 }
-document.getElementById('bmkBtn').onclick = () => {
+$('bmkBtn').onclick = () => {
   const q = sessionQuestions[current];
   toggleBookmark(q._id);
   renderQuestion();
 };
 
 function renderBookmarkList(){
-  const label = document.getElementById('bmkSectionLabel');
-  const list = document.getElementById('bmkList');
-  const bmkQuestions = ALL_QUESTIONS.filter(q => bookmarks.includes(q._id) && isVisibleSubject(q.subject));
+  const label = $('bmkSectionLabel');
+  const list = $('bmkList');
+  const bmkQuestions = bookmarks.map(questionById).filter(q => q && isVisibleSubject(q.subject));
   list.innerHTML = '';
   if(bmkQuestions.length === 0){
-    label.style.display = 'none';
+    label.classList.add('hidden');
     return;
   }
-  label.style.display = 'block';
+  label.classList.remove('hidden');
   bmkQuestions.forEach(q => {
     const card = document.createElement('div');
-    card.className = 'review-card';
-    card.style.background = 'var(--panel-2)';
-    card.style.borderColor = 'var(--line)';
-    card.innerHTML = `<div class="review-q">${q.q}</div><div class="review-line" style="color:var(--ink-mute);">${q.subject || ''} · ${q.topic}</div>`;
+    card.className = 'review-card neutral';
+    card.innerHTML = `<div class="review-meta">${esc(q.subject)} · ${esc(q.topic)}</div><div class="review-q">${esc(q.q)}</div>`;
     list.appendChild(card);
   });
 }
@@ -471,61 +571,61 @@ function clearAllMissed(){
   localStorage.removeItem(K_MISSED);
   renderMissedList();
 }
-document.getElementById('clearMissedBtn').onclick = clearAllMissed;
+$('clearMissedBtn').onclick = clearAllMissed;
 
 function renderMissedList(){
-  const label = document.getElementById('missedSectionLabel');
-  const list = document.getElementById('missedList');
-  const clearBtn = document.getElementById('clearMissedBtn');
+  const label = $('missedSectionLabel');
+  const list = $('missedList');
+  const clearBtn = $('clearMissedBtn');
   const missed = load(K_MISSED, []);
   list.innerHTML = '';
 
   const visibleMissed = missed.filter(m => {
-    const q = ALL_QUESTIONS.find(item => item._id === m.qId);
+    const q = questionById(m.qId);
     return q && isVisibleSubject(q.subject);
   });
 
   if(visibleMissed.length === 0){
-    label.style.display = 'none';
-    clearBtn.style.display = 'none';
+    label.classList.add('hidden');
+    clearBtn.classList.add('hidden');
     return;
   }
-  label.style.display = 'block';
-  clearBtn.style.display = 'inline-block';
+  label.classList.remove('hidden');
+  clearBtn.classList.remove('hidden');
 
-  const letters = ['A','B','C','D'];
   visibleMissed.forEach(m => {
-    const q = ALL_QUESTIONS.find(item => item._id === m.qId);
+    const q = questionById(m.qId);
     const card = document.createElement('div');
     card.className = 'review-card';
     card.innerHTML = `
-      <div class="review-q">${q.q}</div>
-      <div class="review-line" style="color:var(--ink-mute);">${q.subject} · ${q.topic}</div>
-      <div class="review-line your">Your answer: ${m.yourAnswer}</div>
-      <div class="review-line correct">Correct answer: ${letters[q.correct]}. ${q.options[q.correct]}</div>
-      <button class="missed-delete-btn" data-qid="${m.qId}">Remove</button>
+      <div class="review-meta">${esc(q.subject)} · ${esc(q.topic)}</div>
+      <div class="review-q">${esc(q.q)}</div>
+      <div class="review-line your">Your answer: ${esc(m.yourAnswer)}</div>
+      <div class="review-line correct">Correct answer: ${LETTERS[q.correct]}. ${esc(q.options[q.correct])}</div>
+      <button type="button" class="link-btn danger missed-delete-btn" data-qid="${esc(m.qId)}">Remove</button>
     `;
     list.appendChild(card);
   });
 
-  // wire up individual delete buttons
   list.querySelectorAll('.missed-delete-btn').forEach(btn => {
-    btn.onclick = () => removeMissed(Number(btn.dataset.qid));
+    btn.onclick = () => removeMissed(btn.dataset.qid);
   });
 }
 
 // ===================== QUESTION GRID =====================
 function renderQGrid(){
-  const grid = document.getElementById('qGrid');
+  const grid = $('qGrid');
   grid.innerHTML = '';
   sessionQuestions.forEach((q, i) => {
-    const box = document.createElement('div');
+    const box = document.createElement('button');
+    box.type = 'button';
     box.className = 'qbox';
+    box.setAttribute('aria-label', `Go to question ${i + 1}`);
     if(i === current) box.classList.add('current');
     else if(answers[i] !== undefined) box.classList.add('answered');
     box.textContent = i + 1;
     if(isBookmarked(q._id)){
-      const dot = document.createElement('div');
+      const dot = document.createElement('span');
       dot.className = 'bmk-dot';
       box.appendChild(dot);
     }
@@ -537,61 +637,78 @@ function renderQGrid(){
 // ===================== QUESTION RENDER =====================
 function renderQuestion(){
   const q = sessionQuestions[current];
-  document.getElementById('qnum').textContent = 'Q' + (current+1);
-  document.getElementById('qtag').textContent = `${q.subject} · ${q.topic}`;
-  document.getElementById('qtext').textContent = q.q;
-  document.getElementById('progressLabel').textContent = `Question ${current+1} of ${sessionQuestions.length}`;
-  document.getElementById('progressFill').style.width = `${(current / sessionQuestions.length) * 100}%`;
+  $('qnum').textContent = String(current + 1).padStart(2, '0');
+  $('qtag').textContent = `${q.subject} · ${q.topic}`;
+  $('qtext').textContent = q.q;
+  $('progressLabel').textContent = `Question ${current + 1} of ${sessionQuestions.length}`;
+  $('progressFill').style.width = `${((current + 1) / sessionQuestions.length) * 100}%`;
 
-  const bmkBtn = document.getElementById('bmkBtn');
-  bmkBtn.textContent = isBookmarked(q._id) ? '★' : '☆';
-  bmkBtn.classList.toggle('on', isBookmarked(q._id));
+  const bmkBtn = $('bmkBtn');
+  const marked = isBookmarked(q._id);
+  bmkBtn.textContent = marked ? 'Saved ★' : 'Save ☆';
+  bmkBtn.classList.toggle('on', marked);
+  bmkBtn.setAttribute('aria-pressed', marked ? 'true' : 'false');
 
-  const optsDiv = document.getElementById('options');
+  const optsDiv = $('options');
   optsDiv.innerHTML = '';
-  const letters = ['A','B','C','D'];
   const selected = answers[current];
   const revealAnswers = (mode === 'study' && selected !== undefined);
 
   q.options.forEach((opt, i) => {
-    const div = document.createElement('div');
-    div.className = 'opt';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'opt';
     if(mode === 'study' && selected !== undefined){
-      div.classList.add('disabled');
-      if(i === q.correct) div.classList.add('correct');
-      else if(i === selected) div.classList.add('wrong');
+      btn.classList.add('locked');
+      if(i === q.correct) btn.classList.add('correct');
+      else if(i === selected) btn.classList.add('wrong');
     } else if(mode === 'timed' && selected === i){
-      div.classList.add('selected-untimed');
+      btn.classList.add('selected');
     }
-    div.innerHTML = `<span class="letter">${letters[i]}</span><span>${opt}</span>`;
-    div.onclick = () => {
+    btn.innerHTML = `<span class="letter">${LETTERS[i]}</span><span class="opt-text">${esc(opt)}</span>`;
+    btn.onclick = () => {
       if(mode === 'study' && answers[current] !== undefined) return; // lock after reveal in study mode
       answers[current] = i;
       renderQuestion();
     };
-    optsDiv.appendChild(div);
+    optsDiv.appendChild(btn);
   });
 
-  const explainDiv = document.getElementById('explain');
+  const explainDiv = $('explain');
   if(revealAnswers){
-    explainDiv.textContent = q.explain;
+    explainDiv.innerHTML = `<div class="explain-label">Explanation</div><div>${esc(q.explain)}</div>`;
     explainDiv.classList.add('show');
   } else {
     explainDiv.classList.remove('show');
-    explainDiv.textContent = '';
+    explainDiv.innerHTML = '';
   }
 
-  document.getElementById('prevBtn').disabled = current === 0;
-  document.getElementById('nextBtn').textContent = current === sessionQuestions.length - 1 ? 'Finish →' : 'Next →';
+  $('prevBtn').disabled = current === 0;
+  $('nextBtn').textContent = current === sessionQuestions.length - 1 ? 'Finish →' : 'Next →';
 
   renderQGrid();
 }
 
-document.getElementById('prevBtn').onclick = () => { if(current > 0){ current--; renderQuestion(); } };
-document.getElementById('nextBtn').onclick = () => {
+$('prevBtn').onclick = () => { if(current > 0){ current--; renderQuestion(); } };
+$('nextBtn').onclick = () => {
   if(current < sessionQuestions.length - 1){ current++; renderQuestion(); }
   else finishQuiz();
 };
+
+// Keyboard: A–D or 1–4 to answer, ← → to move
+document.addEventListener('keydown', e => {
+  if(!quizActive || profileModalOpen()) return;
+  if(e.ctrlKey || e.metaKey || e.altKey) return;
+  const tag = (e.target && e.target.tagName) || '';
+  if(tag === 'INPUT' || tag === 'TEXTAREA') return;
+  const k = e.key.toLowerCase();
+  const idx = 'abcd'.indexOf(k) >= 0 && k.length === 1 ? 'abcd'.indexOf(k) : ('1234'.indexOf(k) >= 0 && k.length === 1 ? '1234'.indexOf(k) : -1);
+  if(idx >= 0){
+    const opts = $('options').querySelectorAll('.opt');
+    if(opts[idx]) opts[idx].click();
+  } else if(e.key === 'ArrowRight'){ $('nextBtn').click(); }
+  else if(e.key === 'ArrowLeft'){ $('prevBtn').click(); }
+});
 
 // ===================== FINISH / RESULTS =====================
 function finishQuiz(){
@@ -615,34 +732,34 @@ function finishQuiz(){
     }
   });
 
-  document.getElementById('finalScore').textContent = `${correctCount}/${sessionQuestions.length}`;
-  const pct = Math.round((correctCount / sessionQuestions.length) * 100);
-  document.getElementById('finalLabel').textContent = `correct — ${pct}%${mode === 'timed' ? ' (timed set)' : ''}`;
+  const total = sessionQuestions.length;
+  $('finalScore').innerHTML = `${correctCount}<span class="of">/${total}</span>`;
+  const pct = total ? Math.round((correctCount / total) * 100) : 0;
+  $('finalLabel').textContent = `${pct}% correct${mode === 'timed' ? ' · timed set' : ''}`;
 
-  const breakdown = document.getElementById('breakdown');
+  const breakdown = $('breakdown');
   breakdown.innerHTML = '';
   Object.entries(byTopic).forEach(([topic, stats]) => {
     const row = document.createElement('div');
     row.className = 'brow';
-    row.innerHTML = `<span>${topic}</span><span class="val">${stats.correct}/${stats.total}</span>`;
+    row.innerHTML = `<span>${esc(topic)}</span><span class="val">${stats.correct}/${stats.total}</span>`;
     breakdown.appendChild(row);
   });
 
   // Review section — only meaningful for timed mode (study mode already showed answers inline)
-  const reviewSection = document.getElementById('reviewSection');
-  const reviewList = document.getElementById('reviewList');
+  const reviewSection = $('reviewSection');
+  const reviewList = $('reviewList');
   reviewList.innerHTML = '';
   if(mode === 'timed' && wrongList.length > 0){
     reviewSection.classList.remove('hidden');
-    const letters = ['A','B','C','D'];
     wrongList.forEach(({q, userAns}) => {
       const card = document.createElement('div');
       card.className = 'review-card';
-      const yourAnsText = userAns !== undefined ? `${letters[userAns]}. ${q.options[userAns]}` : 'No answer';
+      const yourAnsText = userAns !== undefined ? `${LETTERS[userAns]}. ${q.options[userAns]}` : 'No answer';
       card.innerHTML = `
-        <div class="review-q">${q.q}</div>
-        <div class="review-line your">Your answer: ${yourAnsText}</div>
-        <div class="review-line correct">Correct answer: ${letters[q.correct]}. ${q.options[q.correct]}</div>
+        <div class="review-q">${esc(q.q)}</div>
+        <div class="review-line your">Your answer: ${esc(yourAnsText)}</div>
+        <div class="review-line correct">Correct answer: ${LETTERS[q.correct]}. ${esc(q.options[q.correct])}</div>
       `;
       reviewList.appendChild(card);
     });
@@ -653,11 +770,10 @@ function finishQuiz(){
   // Save missed questions from timed sets for later review
   if(mode === 'timed' && wrongList.length > 0){
     const missed = load(K_MISSED, []);
-    const letters = ['A','B','C','D'];
     wrongList.forEach(({q, userAns}) => {
       // avoid duplicate entries for the same question — replace if it already exists
       const existingIdx = missed.findIndex(m => m.qId === q._id);
-      const yourAnswer = userAns !== undefined ? `${letters[userAns]}. ${q.options[userAns]}` : 'No answer';
+      const yourAnswer = userAns !== undefined ? `${LETTERS[userAns]}. ${q.options[userAns]}` : 'No answer';
       const entry = {
         qId: q._id,
         date: new Date().toISOString(),
@@ -672,7 +788,7 @@ function finishQuiz(){
         subject: q.subject || '',
         topic: q.topic,
         yourAnswer: yourAnswer,
-        correctAnswer: `${letters[q.correct]}. ${q.options[q.correct]}`
+        correctAnswer: `${LETTERS[q.correct]}. ${q.options[q.correct]}`
       });
     });
     save(K_MISSED, missed.slice(0, 200));
@@ -685,21 +801,22 @@ function finishQuiz(){
     topic: sessionLabel,
     mode: mode,
     score: correctCount,
-    total: sessionQuestions.length
+    total: total
   };
   history.unshift(attemptRecord);
   syncToCloud('attempts', attemptRecord);
   save(K_HISTORY, history.slice(0, 20));
   renderHistory();
 
-  document.getElementById('quizArea').classList.add('hidden');
-  document.getElementById('resultsArea').classList.remove('hidden');
+  $('quizArea').classList.add('hidden');
+  $('resultsArea').classList.remove('hidden');
+  window.scrollTo(0, 0);
 }
 
 function renderHistory(){
   const history = load(K_HISTORY, []);
-  const section = document.getElementById('historySection');
-  const list = document.getElementById('historyList');
+  const section = $('historySection');
+  const list = $('historyList');
   if(history.length === 0){ section.classList.add('hidden'); return; }
   section.classList.remove('hidden');
   list.innerHTML = '';
@@ -707,29 +824,27 @@ function renderHistory(){
     const row = document.createElement('div');
     row.className = 'history-row';
     const d = new Date(h.date);
-    const modeTag = h.mode === 'timed' ? ' ⏱' : '';
-    row.innerHTML = `<span style="padding-right:10px;">${d.toLocaleDateString()} &middot; ${h.topic}${modeTag}</span><span style="white-space:nowrap;">${h.score}/${h.total}</span>`;
+    const modeTag = h.mode === 'timed' ? ' · timed' : '';
+    row.innerHTML = `<span>${esc(d.toLocaleDateString())} · ${esc(h.topic)}${modeTag}</span><span class="val">${h.score}/${h.total}</span>`;
     list.appendChild(row);
   });
 }
 
-document.getElementById('retryBtn').onclick = () => {
-  document.getElementById('resultsArea').classList.add('hidden');
-  document.getElementById('setupArea').classList.remove('hidden');
+$('retryBtn').onclick = () => {
+  $('resultsArea').classList.add('hidden');
+  $('setupArea').classList.remove('hidden');
   renderBookmarkList();
   renderMissedList();
 };
 
-document.getElementById('clearHistoryBtn').onclick = () => {
+$('clearHistoryBtn').onclick = () => {
   localStorage.removeItem(K_HISTORY);
   renderHistory();
 };
 
-document.getElementById('resetBtn').onclick = () => {
-  if(!confirm('Clear all saved progress, streak, and bookmarks? This cannot be undone.')) return;
-  localStorage.removeItem(K_HISTORY);
-  localStorage.removeItem(K_STREAK);
-  localStorage.removeItem(K_BOOKMARKS);
+$('resetBtn').onclick = () => {
+  if(!confirm('Clear all saved progress — history, streak, bookmarks and missed questions? Your name and department are kept. This cannot be undone.')) return;
+  [K_HISTORY, K_STREAK, K_BOOKMARKS, K_MISSED, K_BOOKMARKS_OLD, K_MISSED_OLD].forEach(k => localStorage.removeItem(k));
   bookmarks = [];
   clearInterval(timerInterval);
   quizActive = false;
@@ -738,19 +853,22 @@ document.getElementById('resetBtn').onclick = () => {
   renderStreak();
   renderBookmarkList();
   renderMissedList();
-  document.getElementById('quizArea').classList.add('hidden');
-  document.getElementById('resultsArea').classList.add('hidden');
-  document.getElementById('setupArea').classList.remove('hidden');
+  renderHistory();
+  $('quizArea').classList.add('hidden');
+  $('resultsArea').classList.add('hidden');
+  $('setupArea').classList.remove('hidden');
 };
 
 // ===================== MAIN TABS =====================
-document.getElementById('tabPractice').onclick = () => switchMainTab('practice');
-document.getElementById('tabGlossary').onclick = () => switchMainTab('glossary');
+$('tabPractice').onclick = () => switchMainTab('practice');
+$('tabGlossary').onclick = () => switchMainTab('glossary');
 function switchMainTab(tab){
-  document.getElementById('tabPractice').classList.toggle('active', tab === 'practice');
-  document.getElementById('tabGlossary').classList.toggle('active', tab === 'glossary');
-  document.getElementById('practiceTab').classList.toggle('hidden', tab !== 'practice');
-  document.getElementById('glossaryTab').classList.toggle('hidden', tab !== 'glossary');
+  $('tabPractice').classList.toggle('active', tab === 'practice');
+  $('tabGlossary').classList.toggle('active', tab === 'glossary');
+  $('tabPractice').setAttribute('aria-selected', tab === 'practice');
+  $('tabGlossary').setAttribute('aria-selected', tab === 'glossary');
+  $('practiceTab').classList.toggle('hidden', tab !== 'practice');
+  $('glossaryTab').classList.toggle('hidden', tab !== 'glossary');
 }
 
 // ===================== GLOSSARY TAB =====================
@@ -761,21 +879,20 @@ function visibleGlossarySubjects(){
 }
 
 function renderGlossarySubjectBar(){
-  const bar = document.getElementById('glossarySubjectBar');
+  const bar = $('glossarySubjectBar');
   bar.innerHTML = '';
   const subjects = visibleGlossarySubjects();
   if(!subjects.includes(activeGlossarySubject)) activeGlossarySubject = subjects[0] || null;
   subjects.forEach(subj => {
-    const chip = document.createElement('div');
-    chip.className = 'chip' + (subj === activeGlossarySubject ? ' active' : '');
-    chip.textContent = subj;
-    chip.onclick = () => { activeGlossarySubject = subj; renderGlossaryContent(); renderGlossarySubjectBar(); };
-    bar.appendChild(chip);
+    bar.appendChild(makeChip(subj, {
+      active: subj === activeGlossarySubject,
+      onclick: () => { activeGlossarySubject = subj; renderGlossaryContent(); renderGlossarySubjectBar(); }
+    }));
   });
 }
 
 function renderGlossaryContent(){
-  const container = document.getElementById('glossaryContent');
+  const container = $('glossaryContent');
   container.innerHTML = '';
 
   if(!activeGlossarySubject){
@@ -788,7 +905,6 @@ function renderGlossaryContent(){
   if(data.terms && data.terms.length){
     const label = document.createElement('div');
     label.className = 'section-label';
-    label.style.marginTop = '0';
     label.textContent = 'Root words & prefixes';
     container.appendChild(label);
 
@@ -796,10 +912,10 @@ function renderGlossaryContent(){
       const card = document.createElement('div');
       card.className = 'g-card';
       card.innerHTML = `
-        <div class="g-term">${t.term}</div>
-        <div class="g-meaning">${t.meaning}</div>
-        <div class="g-example">e.g. ${t.example}</div>
-        ${t.fact ? `<div class="g-fact">${t.fact}</div>` : ''}
+        <div class="g-term">${esc(t.term)}</div>
+        <div class="g-meaning">${esc(t.meaning)}</div>
+        <div class="g-example">e.g. ${esc(t.example)}</div>
+        ${t.fact ? `<div class="g-fact">${esc(t.fact)}</div>` : ''}
       `;
       container.appendChild(card);
     });
@@ -814,7 +930,7 @@ function renderGlossaryContent(){
     data.facts.forEach(f => {
       const card = document.createElement('div');
       card.className = 'fact-card';
-      card.innerHTML = `<div class="fact-text">${f.fact}</div><div class="fact-tag">${f.tag}</div>`;
+      card.innerHTML = `<div class="fact-text">${esc(f.fact)}</div><div class="fact-tag">${esc(f.tag)}</div>`;
       container.appendChild(card);
     });
   }
