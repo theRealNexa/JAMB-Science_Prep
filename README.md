@@ -1,4 +1,3 @@
-
 # JAMB Prep
 
 A multi-subject JAMB practice app: study mode, timed mock sets, bookmarks, a missed-questions list, daily streaks and a Need-to-Know reference tab. Plain HTML, CSS and JavaScript. No framework and no build step.
@@ -25,7 +24,9 @@ A multi-subject JAMB practice app: study mode, timed mock sets, bookmarks, a mis
 | Mathematics | everyone | 300 (15 topics × 20) |
 | Chemistry | Science | 150 (Stoichiometry, Gas Laws, Kinetic Theory) |
 | English | everyone | none yet |
-| Biology | Science | none yet (glossary only) |
+| Biology | Science | 39 (Classification & Diversity, Evolution & Adaptation, Plant Biology, Human Physiology, Nutrition, Ecology, Genetics), plus a glossary |
+| CRS | Art | 80 (Patriarchs & the Exodus, Judges, Kings & Kingdoms, Prophets, Life & Ministry of Jesus, Acts & the Early Church, Letters of Paul & Christian Living) |
+| Government | Art | 132 (Concepts & Forms of Government, Parties, Elections & Public Opinion, Pre-Colonial & Colonial Administration, Nigerian Political History & Constitutions, Public Administration, Foreign Policy & International Organisations) |
 
 Subjects with no questions appear as "soon" and can't be selected.
 
@@ -55,6 +56,8 @@ Add objects to the right file in `questions/`:
 ```
 
 `subject` is filled in automatically. All text is escaped before display, so `x < 3` and `a & b` are safe to write as-is. HTML tags are shown literally, not rendered.
+
+Subjects with questions from several exam years keep them all in the one subject file, with a comment header (for example `// ─── SET 2 ... ───`) marking where each set begins.
 
 **Question ids are stable.** Each id is derived from the subject and question text, so you can reorder or insert questions freely without breaking students' saved bookmarks and missed lists. The one rule: **editing a question's text gives it a new id**, which drops it from anyone's saved lists. To fix a typo without that, give the question an explicit `id: "chem-stoich-001"` field first.
 
