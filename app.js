@@ -17,6 +17,8 @@ const SUBJECTS = [
   { name: "Mathematics", dept: "general", data: typeof MATHEMATICS_QUESTIONS !== 'undefined' ? MATHEMATICS_QUESTIONS : [] },
   { name: "English",     dept: "general", data: typeof ENGLISH_QUESTIONS     !== 'undefined' ? ENGLISH_QUESTIONS     : [] },
   { name: "Biology",     dept: "science", data: typeof BIOLOGY_QUESTIONS     !== 'undefined' ? BIOLOGY_QUESTIONS     : [] },
+  { name: "CRS",        dept: "art",     data: typeof CRS_QUESTIONS         !== 'undefined' ? CRS_QUESTIONS         : [] },
+  { name: "Government", dept: "art",     data: typeof GOVERNMENT_QUESTIONS  !== 'undefined' ? GOVERNMENT_QUESTIONS  : [] },
 ];
 
 function hashId(str){ // FNV-1a, 32-bit
